@@ -69,8 +69,10 @@ if counter < scenario.get("transientFailures", 0) or counter >= scenario.get("fa
     if "transientUntil" in scenario:
         # Fail only once that moment has come, as a slow failing read does.
         sleep_until(scenario["transientUntil"])
-    print("connection reset by peer", file=sys.stderr)
-    sys.exit(1)
+    if scenario.get("failureStdout") is not None:
+        print(scenario["failureStdout"])
+    print(scenario.get("failureStderr", "connection reset by peer"), file=sys.stderr)
+    sys.exit(scenario.get("failureExit", 1))
 
 def output(value=None, pages=None):
     """VALUE, or one page of PAGES as the endpoint's page parameter selects."""
@@ -447,6 +449,84 @@ def matrix_jobs(count: int, status: str = "completed", conclusion: str | None = 
     ]
 
 
+class GhTransportTests(unittest.TestCase):
+    def test_temporary_cli_failures_are_retryable(self) -> None:
+        messages = [
+            "unexpected end of JSON input",
+            "stream error: stream ID 1; CANCEL; received from peer",
+            "http2: Transport: cannot retry err [stream error: stream ID 3; REFUSED_STREAM; received from peer]",
+            "unexpected EOF",
+            "error connecting to api.github.com",
+            "network is unreachable",
+            "Something went wrong while executing your query",
+        ]
+        for message in messages:
+            with self.subTest(message=message):
+                with self.assertRaises(kgr_github.TransientError):
+                    kgr_github.Gh.fail(subprocess.CompletedProcess(["gh"], 1, "", message))
+
+    def test_cli_status_precedes_a_graphql_errors_payload(self) -> None:
+        for status in (408, 502, 503, 504):
+            with self.subTest(status=status):
+                with self.assertRaises(kgr_github.TransientError):
+                    kgr_github.Gh.fail(subprocess.CompletedProcess(
+                        ["gh"], 1, '{"errors":[{"message":"unavailable"}]}', f'gh: unavailable (HTTP {status})',
+                    ))
+
+    def test_rest_status_is_used_even_when_stderr_has_no_status(self) -> None:
+        for status in (408, 502, 503, 504):
+            with self.subTest(status=status):
+                gh = kgr_github.Gh(kgr_github.Metrics(time.monotonic()))
+                response = subprocess.CompletedProcess(
+                    ["gh"], 1, f'HTTP/2.0 {status} Temporary failure\r\n\r\n{{"errors":[{{"message":"unavailable"}}]}}',
+                    "gh: upstream unavailable",
+                )
+                with unittest.mock.patch.object(gh, "call", return_value=response):
+                    with self.assertRaises(kgr_github.TransientError):
+                        gh.get("repos/owner/repo")
+
+    def test_permanent_errors_do_not_retry_even_with_transport_words(self) -> None:
+        for status in (400, 401, 403, 404):
+            with self.subTest(status=status):
+                gh = kgr_github.Gh(kgr_github.Metrics(time.monotonic()))
+                response = subprocess.CompletedProcess(
+                    ["gh"], 1, f'HTTP/2.0 {status} Rejected\r\n\r\n{{"message":"Not Found"}}',
+                    "gh: error connecting to api.github.com: permission denied",
+                )
+                with unittest.mock.patch.object(gh, "call", return_value=response):
+                    with self.assertRaises(kgr_github.WaitError) as caught:
+                        gh.get("repos/owner/repo")
+                self.assertIs(type(caught.exception), kgr_github.WaitError)
+        with self.assertRaises(kgr_github.WaitError) as caught:
+            kgr_github.Gh.fail(subprocess.CompletedProcess(["gh"], 1, "", "unknown flag: --timeout"))
+        self.assertIs(type(caught.exception), kgr_github.WaitError)
+
+    def test_malformed_json_responses_are_retryable(self) -> None:
+        for text in ("", "  ", '{"data":', '{"data":"unfinished', '{"data":{}', '{"data":nul', '{"data":1e', '{"data":"\\u12', '{"data":wrong}', '{"data":1,}', 'not json'):
+            with self.subTest(text=text):
+                with self.assertRaises(kgr_github.TransientError):
+                    kgr_github.Gh.decode(text)
+
+    def test_graphql_backend_failure_retries_but_query_errors_do_not(self) -> None:
+        with self.assertRaises(kgr_github.TransientError):
+            kgr_github.Gh.decode(json.dumps({"errors": [{"message": "Something went wrong while executing your query"}]}))
+        for field in ("timeout", "quota"):
+            with self.subTest(field=field):
+                with self.assertRaises(kgr_github.WaitError) as caught:
+                    kgr_github.Gh.decode(json.dumps({"errors": [{"message": f"Field '{field}' doesn't exist on type 'Query'"}]}))
+                self.assertIs(type(caught.exception), kgr_github.WaitError)
+        with self.assertRaises(kgr_github.WaitError) as caught:
+            kgr_github.Gh.decode(json.dumps({"errors": [
+                {"message": "Something went wrong while executing your query"},
+                {"message": "Field 'timeout' doesn't exist on type 'Query'"},
+            ]}))
+        self.assertIs(type(caught.exception), kgr_github.WaitError)
+        for message in ("API rate limit exceeded", "rate-limit reached", "quota exceeded", "exceeded your quota", "quota exhausted"):
+            with self.subTest(message=message):
+                with self.assertRaises(kgr_github.RateLimited):
+                    kgr_github.Gh.decode(json.dumps({"errors": [{"message": message}]}))
+
+
 class WaitCommandsTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -516,6 +596,86 @@ class WaitCommandsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(output["state"], "satisfied")
         self.assertEqual(output["metrics"]["observations"], 1)
+
+    def test_wait_retries_temporary_transport_responses(self) -> None:
+        responses = [
+            {"failureStderr": "unexpected end of JSON input"},
+            {"failureStderr": "stream error: stream ID 1; CANCEL; received from peer"},
+            {"failureStderr": "http2: Transport: cannot retry err [stream error: REFUSED_STREAM]"},
+            {"failureStderr": "unexpected EOF"},
+            {"failureStderr": "error connecting to api.github.com"},
+            {"failureStderr": "network is unreachable"},
+            {"failureStderr": "Something went wrong while executing your query"},
+            {"failureStderr": "", "failureStdout": '{"data":', "failureExit": 0},
+            {"failureStderr": "", "failureStdout": '{"data":nul', "failureExit": 0},
+            {"failureStderr": "", "failureStdout": '{"data":1e', "failureExit": 0},
+            {"failureStderr": "", "failureStdout": '{"data":"\\u12', "failureExit": 0},
+            {"failureStderr": "", "failureStdout": json.dumps({"errors": [{"message": "Something went wrong while executing your query"}]}), "failureExit": 0},
+        ]
+        responses.extend({
+            "failureStderr": f"gh: unavailable (HTTP {status})",
+            "failureStdout": '{"errors":[{"message":"unavailable"}]}',
+        } for status in (408, 502, 503, 504))
+        for response in responses:
+            with self.subTest(response=response):
+                self.counter.unlink(missing_ok=True)
+                self.write_scenario(transientFailures=1, **response)
+                result, output = self.run_json(
+                    DELIVERY, "wait", "checks-terminal", "--repo", "owner/repo", "--pr", "7",
+                    "--head", "b111111111111111111111111111111111111111", "--check", "CI",
+                    "--deadline", self.deadline(), "--interval", "0.01",
+                )
+                self.assertEqual((result.returncode, output["state"]), (0, "satisfied"), output)
+                self.assertEqual(output["metrics"]["retries"], 1)
+                self.assertEqual(output["metrics"]["observations"], 1)
+
+    def test_wait_stops_on_permanent_transport_errors(self) -> None:
+        for message in ("gh: Bad credentials (HTTP 401)", "gh: Resource not accessible (HTTP 403)", "gh: Not Found (HTTP 404)", "unknown flag: --timeout"):
+            with self.subTest(message=message):
+                self.counter.unlink(missing_ok=True)
+                self.write_scenario(transientFailures=1, failureStderr=message)
+                result, output = self.run_json(
+                    DELIVERY, "wait", "checks-terminal", "--repo", "owner/repo", "--pr", "7",
+                    "--head", "b111111111111111111111111111111111111111", "--check", "CI",
+                    "--deadline", self.deadline(), "--interval", "0.01",
+                )
+                self.assertEqual((result.returncode, output["state"]), (2, "operational-error"), output)
+                self.assertEqual(output["metrics"]["retries"], 0)
+                self.assertEqual(self.counter.read_text(), "1")
+
+    def test_wait_stops_on_a_graphql_query_error_that_mentions_a_transport_word(self) -> None:
+        for field in ("timeout", "quota"):
+            with self.subTest(field=field):
+                self.counter.unlink(missing_ok=True)
+                message = f"Field '{field}' doesn't exist on type 'Query'"
+                self.write_scenario(
+                    transientFailures=1, failureStderr=f"GraphQL: {message}",
+                    failureStdout=json.dumps({"errors": [{"message": message}]}),
+                )
+                result, output = self.run_json(
+                    DELIVERY, "wait", "checks-terminal", "--repo", "owner/repo", "--pr", "7",
+                    "--head", "b111111111111111111111111111111111111111", "--check", "CI",
+                    "--deadline", self.deadline(), "--interval", "0.01",
+                )
+                self.assertEqual((result.returncode, output["state"]), (2, "operational-error"), output)
+                self.assertEqual(output["metrics"]["retries"], 0)
+                self.assertEqual(self.counter.read_text(), "1")
+
+    def test_wait_retries_rest_temporary_status_without_status_in_stderr(self) -> None:
+        for status in (408, 502, 503, 504):
+            with self.subTest(status=status):
+                self.counter.unlink(missing_ok=True)
+                self.write_scenario(
+                    transientFailures=1, failureStderr="gh: upstream unavailable",
+                    failureStdout=f'HTTP/2.0 {status} Temporary failure\r\n\r\n{{"errors":[{{"message":"unavailable"}}]}}',
+                )
+                result, output = self.run_json(
+                    DELIVERY, "wait", "workflow-terminal", "--repo", "owner/repo", "--run-id", "44",
+                    "--deadline", self.deadline(), "--interval", "0.01",
+                )
+                self.assertEqual((result.returncode, output["state"]), (0, "satisfied"), output)
+                self.assertEqual(output["metrics"]["retries"], 1)
+                self.assertEqual(output["metrics"]["observations"], 1)
 
     def test_a_named_check_that_came_from_a_dispatched_run_satisfies_with_the_required_check_note(self) -> None:
         self.write_scenario(pull=pull("b111111111111111111111111111111111111111", [

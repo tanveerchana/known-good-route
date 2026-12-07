@@ -68,6 +68,7 @@ FOLLOW_UP_RETRY = 5
 MISSING_GRACE = 60
 MISSING_POLL = 1
 NEXT_LINK = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
+RATE_LIMIT_MARKERS = ("rate limit", "rate-limit", "quota exceeded", "exceeded your quota", "quota exhausted")
 # A commit's full object ID: SHA-1, or SHA-256 in a repository that uses it.
 FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -276,12 +277,34 @@ class Gh:
             raise TransientError(f"gh request timed out after {self.timeout}s") from error
 
     @staticmethod
-    def fail(completed: subprocess.CompletedProcess[str], body: str | None = None) -> None:
+    def fail(completed: subprocess.CompletedProcess[str], body: str | None = None, status: int | None = None) -> None:
         message = (completed.stderr or (completed.stdout if body is None else body)).strip()
         lowered = message.lower()
-        if "rate limit" in lowered or "rate-limit" in lowered or "quota" in lowered or "http 429" in lowered:
+        if status is None:
+            match = re.search(r"\bhttp (\d{3})\b", lowered)
+            status = int(match.group(1)) if match else None
+        if status in (401, 404) or lowered.startswith(("unknown flag:", "unknown shorthand flag:", "unknown command ")):
+            raise WaitError(message or f"gh exited {completed.returncode}")
+        if status in (408, 502, 503, 504):
+            raise TransientError(message or "temporary GitHub transport failure")
+        if status == 429 or any(marker in lowered for marker in RATE_LIMIT_MARKERS):
             raise RateLimited(message or "GitHub API rate limit exceeded")
-        if any(marker in lowered for marker in ("timeout", "timed out", "connection reset", "temporary failure", "could not resolve host", "http 502", "http 503", "http 504")):
+        if status is not None and 400 <= status < 500:
+            raise WaitError(message or f"gh exited {completed.returncode}")
+        response = completed.stdout if body is None else body
+        try:
+            payload = json.loads(response)
+        except json.JSONDecodeError:
+            pass
+        else:
+            if isinstance(payload, dict) and payload.get("errors"):
+                Gh.decode(response)
+        if any(marker in lowered for marker in (
+            "timeout", "timed out", "connection reset", "temporary failure", "could not resolve host",
+            "http 502", "http 503", "http 504", "unexpected end of json input", "unexpected eof",
+            "stream error:", "error connecting to api.github.com", "network is unreachable",
+            "something went wrong while executing your query",
+        )):
             raise TransientError(message or "temporary GitHub transport failure")
         raise WaitError(message or f"gh exited {completed.returncode}")
 
@@ -290,12 +313,17 @@ class Gh:
         try:
             payload = json.loads(text)
         except json.JSONDecodeError as error:
-            raise WaitError("gh returned malformed JSON") from error
+            raise TransientError("gh returned malformed JSON") from error
         if isinstance(payload, dict) and payload.get("errors"):
             message = json.dumps(payload["errors"], sort_keys=True)
             lowered = message.lower()
-            if "rate limit" in lowered or "rate-limit" in lowered or "quota" in lowered:
+            if any(marker in lowered for marker in RATE_LIMIT_MARKERS):
                 raise RateLimited(message)
+            if isinstance(payload["errors"], list) and all(
+                isinstance(item, dict) and "something went wrong while executing your query" in str(item.get("message", "")).lower()
+                for item in payload["errors"]
+            ):
+                raise TransientError(f"GitHub GraphQL error: {message}")
             raise WaitError(f"GitHub GraphQL error: {message}")
         return payload
 
@@ -394,7 +422,7 @@ class Gh:
                 if status == 429 or "rate limit" in (completed.stderr + body).lower():
                     self.retry_at = max(self.retry_at or 0.0, time.time() + SECONDARY_BACKOFF)
         if completed.returncode != 0 or status is None or not 200 <= status < 300:
-            self.fail(completed, body)
+            self.fail(completed, body, status)
         payload = self.decode(body)
         link = NEXT_LINK.search(headers.get("link", ""))
         following = link.group(1) if link else None
